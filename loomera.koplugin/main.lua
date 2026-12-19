@@ -1,18 +1,31 @@
 --[[
 Loomera — KOReader plugin.
 
-Pushes reading STATS (statistics.sqlite3) and HIGHLIGHTS (per-book sidecar
-metadata.epub.lua) to a self-hosted Loomera server over HTTPS, and opens the
-server's OPDS catalog in KOReader's built-in browser. Designed to REPLACE
-Syncthing: every network call is opt-in, pcall-guarded, and surfaces a clear
-InfoMessage on failure so it can never crash KOReader.
+Syncs reading sessions, highlights, finished books (+ your star rating) and the
+words you look up to a self-hosted Loomera server, and browses its OPDS library.
+Designed to REPLACE Syncthing: every network call is pcall-guarded and surfaces a
+clear InfoMessage on failure so it can never crash KOReader.
 
-Server contract (targets, do not change server-side behaviour):
-  POST {server}/nightly/reading     multipart file=statistics.sqlite3 bytes
-  POST {server}/nightly/highlights  multipart file=metadata.epub.lua bytes,
-                                     book=<book base name>
-  GET  {server}/opds                OPDS catalog (no auth)
-Both POSTs are guarded by  Authorization: Bearer <sync_token>.
+When it syncs (never forcing Wi-Fi on except when you tap Sync / Check for updates):
+  * as soon as Wi-Fi connects, on sleep, on power-off and when a book closes;
+  * right after you mark a book finished (or rate it) — if the server is reachable.
+New magazine issues your server publishes are downloaded into Periodicals/ when
+Wi-Fi comes up (at most every 3 hours) or via Tools → Loomera → Download periodicals.
+Before each push it asks KOReader to write the open book's progress + stats to
+disk, and checkpoints the SQLite WAL, so the server never gets a stale copy.
+
+Server contract (all POSTs/GETs except /opds carry  Authorization: Bearer <token>):
+  POST /nightly/reading_rows   JSON {rows:[...]}   new reading sessions only (with
+                               the book's MD5 fingerprint); weekly + manual syncs
+  POST /nightly/reading        multipart statistics.sqlite3 — the full reconcile
+  POST /nightly/highlights     multipart metadata.epub.lua + book=<base name>
+  POST /nightly/koreader_event JSON {events:[...]}  finished / reading / rating
+  POST /nightly/vocab          multipart vocabulary_builder.sqlite3
+  GET  /nightly/koreader-plugin/manifest|file/<name>   self-update
+  GET  /nightly/koreader/periodicals/manifest|file    magazine issues → Periodicals/
+  GET  /opds                   OPDS catalog (no auth)
+Older servers without the newer endpoints are detected (404) and the plugin falls
+back to the full upload, so a new plugin is safe against an old server.
 ]]--
 
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -44,7 +57,25 @@ local Loomera = WidgetContainer:extend{
     -- Short timeout (seconds) for the reachability probe so the sleep-sync
     -- never blocks the UI when the server is down / out of range.
     PROBE_TIMEOUT = 4,
+    -- Seconds to wait after Wi-Fi connects before syncing (DNS/DHCP settle).
+    WIFI_SYNC_DELAY = 5,
+    -- Full stats reconcile at least this often (the rest are delta pushes).
+    FULL_SYNC_EVERY = 7 * 86400,
+    -- Check the server for new periodical issues at most this often (on Wi-Fi up).
+    PERIODICALS_EVERY = 3 * 3600,
+    -- Delta pushes re-send this much history: KOReader inserts a page's row when
+    -- you LEAVE the page, so a row can land with a start_time a bit older than
+    -- the newest one already sent. The server upserts, so overlap is harmless.
+    DELTA_OVERLAP = 6 * 3600,
+    -- Above this many new rows, send the whole DB instead of a JSON delta.
+    MAX_DELTA_ROWS = 20000,
+    -- Check the server for a plugin update at most this often (on Wi-Fi syncs).
+    UPDATE_CHECK_EVERY = 86400,
 }
+
+-- Shared by every Loomera instance (the reader and the file browser each get
+-- one), so a close→file-browser hop doesn't sync twice.
+local _last_autosync = 0
 
 ------------------------------------------------------------------------------
 -- Config loading
@@ -73,6 +104,22 @@ local function decode_json(str)
     return nil
 end
 
+-- JSON encode with the same rapidjson → json fallback. nil on failure (e.g. a
+-- title with invalid UTF-8) — callers then fall back to a file upload.
+local function encode_json(tbl)
+    local ok, mod = pcall(require, "rapidjson")
+    if ok and mod and mod.encode then
+        local ok2, res = pcall(mod.encode, tbl)
+        if ok2 and type(res) == "string" then return res end
+    end
+    local ok3, mod3 = pcall(require, "json")
+    if ok3 and mod3 and mod3.encode then
+        local ok4, res4 = pcall(mod3.encode, tbl)
+        if ok4 and type(res4) == "string" then return res4 end
+    end
+    return nil
+end
+
 function Loomera:init()
     -- 1) wizard-baked config (shipped template returns empty strings).
     local cfg = {}
@@ -89,7 +136,6 @@ function Loomera:init()
         self.server_url = (self.store:readSetting("server_url") or self.server_url or ""):gsub("%s+", "")
         self.sync_token = (self.store:readSetting("sync_token") or self.sync_token or ""):gsub("%s+", "")
     end
-    self._last_autosync = 0
 
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
@@ -140,7 +186,7 @@ function Loomera.httpPostMultipart(url, parts, token)
     local boundary = "----LoomeraBoundary" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
     local CRLF = "\r\n"
     local chunks = {}
-    for _, p in ipairs(parts) do
+    for _i, p in ipairs(parts) do
         local header = "--" .. boundary .. CRLF
             .. 'Content-Disposition: form-data; name="' .. p.name .. '"'
         if p.filename then
@@ -191,49 +237,63 @@ function Loomera.httpPostMultipart(url, parts, token)
     return true, code, table.concat(resp)
 end
 
--- Lightweight GET used only by the reachability probe. Mirrors the lazy/guarded
--- module loading of httpPostMultipart. Returns ok(boolean), code(number|string),
--- body(string). `timeout` is in seconds and is applied to the socket layer so a
--- dead/unreachable server fails fast instead of blocking the UI.
-function Loomera.httpGet(url, timeout)
+-- Generic request: o = { url=, method=, body=, content_type=, token=, timeout= }.
+-- Mirrors the lazy/guarded module loading of httpPostMultipart. Returns
+-- ok(boolean), code(number|string), body(string). `timeout` (seconds) is applied
+-- to the socket layer so a dead server fails fast instead of blocking the UI.
+function Loomera.httpRequest(o)
+    local url = o.url
     local is_https = url:lower():match("^https://") ~= nil
-    local httpmod, ltn12
-    do
-        local mod_name = is_https and "ssl.https" or "socket.http"
-        local ok, mod = pcall(require, mod_name)
-        if not ok or not mod then
-            return false, "no-http", "HTTP module unavailable: " .. mod_name
-        end
-        httpmod = mod
-        local ok2, l = pcall(require, "ltn12")
-        if not ok2 or not l then
-            return false, "no-ltn12", "ltn12 module unavailable"
-        end
-        ltn12 = l
+    local mod_name = is_https and "ssl.https" or "socket.http"
+    local ok, httpmod = pcall(require, mod_name)
+    if not ok or not httpmod then
+        return false, "no-http", "HTTP module unavailable: " .. mod_name
     end
-
-    -- Apply a global socket timeout for the probe. socket.http / ssl.https both
-    -- honour the TIMEOUT field on the module table; we set it best-effort and
-    -- restore it afterwards so we don't perturb other callers.
+    local ok2, ltn12 = pcall(require, "ltn12")
+    if not ok2 or not ltn12 then
+        return false, "no-ltn12", "ltn12 module unavailable"
+    end
+    local headers = {}
+    if o.body then
+        headers["Content-Type"] = o.content_type or "application/octet-stream"
+        headers["Content-Length"] = tostring(#o.body)
+    end
+    if o.token and o.token ~= "" then
+        headers["Authorization"] = "Bearer " .. o.token
+    end
+    -- socket.http / ssl.https honour the module's TIMEOUT field; set it
+    -- best-effort and restore it so other callers aren't perturbed.
     local prev_timeout = httpmod.TIMEOUT
-    if timeout then httpmod.TIMEOUT = timeout end
-
+    if o.timeout then httpmod.TIMEOUT = o.timeout end
     local resp = {}
-    local ok, r, code = pcall(httpmod.request, {
+    local okr, r, code = pcall(httpmod.request, {
         url = url,
-        method = "GET",
+        method = o.method or (o.body and "POST" or "GET"),
+        headers = headers,
+        source = o.body and ltn12.source.string(o.body) or nil,
         sink = ltn12.sink.table(resp),
     })
-
     httpmod.TIMEOUT = prev_timeout
-
-    if not ok then
+    if not okr then
         return false, "exception", tostring(r)
     end
     if r == nil then
         return false, "request-failed", tostring(code)
     end
     return true, code, table.concat(resp)
+end
+
+-- GET (optionally Bearer-authenticated).
+function Loomera.httpGet(url, timeout, token)
+    return Loomera.httpRequest{ url = url, timeout = timeout, token = token }
+end
+
+-- POST a Lua table as JSON. ok=false, code="encode" if it can't be encoded.
+function Loomera.httpPostJson(url, tbl, token, timeout)
+    local body = encode_json(tbl)
+    if not body then return false, "encode", "could not encode JSON" end
+    return Loomera.httpRequest{ url = url, body = body, content_type = "application/json",
+                                token = token, timeout = timeout or 60 }
 end
 
 ------------------------------------------------------------------------------
@@ -320,15 +380,86 @@ function Loomera:statsDbPath()
     return DataStorage:getSettingsDir() .. "/statistics.sqlite3"
 end
 
--- Internal: perform the stats push (assumes we are already online). Returns
--- ok, message. The statistics DB is ALWAYS pushed in full; the server uses
--- INSERT OR REPLACE on (start_time, title), so re-pushing the whole DB is
--- idempotent — no duplicate rows are ever created.
-function Loomera:_pushStats()
+function Loomera:vocabDbPath()
+    return DataStorage:getSettingsDir() .. "/vocabulary_builder.sqlite3"
+end
+
+local function sqlite_mod()
+    local ok, SQ3 = pcall(require, "lua-ljsqlite3/init")
+    if ok and SQ3 and SQ3.open then return SQ3 end
+    return nil
+end
+
+-- Fold the SQLite write-ahead log into the main file before uploading its
+-- bytes. KOReader keeps statistics + vocabulary in WAL mode where the device
+-- supports it, and the newest rows can sit in the -wal file for a long time — a
+-- raw upload would silently miss them. Best-effort; harmless if not in WAL mode.
+local function checkpoint(path)
+    local SQ3 = sqlite_mod()
+    if not SQ3 or not file_mtime(path) then return end
+    pcall(function()
+        local conn = SQ3.open(path)
+        conn:exec("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn:close()
+    end)
+end
+
+-- Reading sessions newer than `since` (unix seconds), straight from KOReader's
+-- statistics DB (SQLite sees WAL rows, unlike a raw file copy). Each row carries
+-- the book's partial MD5 — KOReader's own file fingerprint — so the server
+-- matches sessions to the FILE, not to a title that may differ or be "Book".
+-- nil = can't read the DB here (or too many rows) → caller does a full upload.
+function Loomera:_statsRowsSince(since)
+    local SQ3 = sqlite_mod()
+    if not SQ3 or not file_mtime(self:statsDbPath()) then return nil end
+    local okc, conn = pcall(SQ3.open, self:statsDbPath(), "ro")
+    if not okc or not conn then return nil end
+    local rows, too_many = {}, false
+    local ok = pcall(function()
+        local res = conn:exec(string.format(
+            "SELECT b.title, b.authors, b.md5, p.page, p.start_time, p.duration "
+            .. "FROM page_stat_data p JOIN book b ON p.id_book = b.id "
+            .. "WHERE p.start_time > %d ORDER BY p.start_time LIMIT %d",
+            math.floor(since), self.MAX_DELTA_ROWS + 1))
+        if not res or not res[1] then return end
+        local n = #res[1]
+        if n > self.MAX_DELTA_ROWS then too_many = true; return end
+        for i = 1, n do
+            rows[#rows + 1] = {
+                title = tostring(res[1][i] or ""),
+                authors = tostring(res[2][i] or ""),
+                md5 = tostring(res[3][i] or ""),
+                page = tonumber(res[4][i]) or 0,
+                start_time = tonumber(res[5][i]) or 0,
+                duration = tonumber(res[6][i]) or 0,
+            }
+        end
+    end)
+    pcall(function() conn:close() end)
+    if not ok or too_many then return nil end
+    return rows
+end
+
+-- Newest session start in the stats DB (the delta watermark after a full push).
+function Loomera:_statsMaxStart()
+    local SQ3 = sqlite_mod()
+    if not SQ3 then return nil end
+    local okc, conn = pcall(SQ3.open, self:statsDbPath(), "ro")
+    if not okc or not conn then return nil end
+    local v
+    pcall(function() v = tonumber(conn:rowexec("SELECT MAX(start_time) FROM page_stat_data;")) end)
+    pcall(function() conn:close() end)
+    return v
+end
+
+-- Full upload of the statistics DB (authoritative: the server replaces its
+-- KOReader rows with exactly what's in it, so deleted books/sessions go too).
+function Loomera:_pushStatsFull()
     local path = self:statsDbPath()
+    checkpoint(path)
     local data, err = read_file_bytes(path)
     if not data then
-        return false, T(_("Loomera: no statistics DB\n%1"), tostring(err))
+        return nil, T(_("no statistics DB\n%1"), tostring(err))
     end
     local url = self:baseUrl() .. "/nightly/reading"
     local ok, code, body = self.httpPostMultipart(url, {
@@ -336,8 +467,128 @@ function Loomera:_pushStats()
           content_type = "application/octet-stream", data = data },
     }, self.sync_token)
     local good, msg = format_result(ok, code, body)
-    if not good then logger.warn("Loomera: stats sync failed:", msg) end
+    if good then
+        self.store:saveSetting("last_full_stats", os.time())
+        self.store:saveSetting("stats_watermark", self:_statsMaxStart() or os.time())
+    else
+        logger.warn("Loomera: stats sync failed:", msg)
+    end
     return good, msg
+end
+
+-- Reading stats: a small JSON delta of the new sessions normally; the full DB
+-- on manual Sync, weekly, first run, when the delta can't be built, or when the
+-- server predates the delta endpoint. Returns ok (true / false / nil = skipped,
+-- e.g. Statistics plugin off), message.
+function Loomera:_pushStats(opts)
+    opts = opts or {}
+    if not file_mtime(self:statsDbPath()) then
+        return nil, _("Statistics plugin has no data yet")
+    end
+    local now = os.time()
+    local last_full = tonumber(self.store:readSetting("last_full_stats")) or 0
+    local wm = tonumber(self.store:readSetting("stats_watermark")) or 0
+    if not opts.full and wm > 0 and (now - last_full) < self.FULL_SYNC_EVERY then
+        local rows = self:_statsRowsSince(math.max(0, wm - self.DELTA_OVERLAP))
+        local newest = 0
+        for _i, r in ipairs(rows or {}) do
+            if r.start_time > newest then newest = r.start_time end
+        end
+        -- The overlap re-reads rows already sent; only push when something is NEW.
+        if rows and newest <= wm then
+            return true, _("reading up to date")
+        elseif rows then
+            local ok, code, body = self.httpPostJson(self:baseUrl() .. "/nightly/reading_rows",
+                { rows = rows }, self.sync_token)
+            local n = tonumber(code)
+            if ok and n and n >= 200 and n < 300 then
+                self.store:saveSetting("stats_watermark", newest)
+                return true, T(_("%1 reading sessions"), #rows)
+            end
+            -- Anything but "endpoint missing" (old server) / "couldn't encode" is a
+            -- real failure: report it and retry next time.
+            if not ((ok and (n == 404 or n == 405)) or code == "encode") then
+                local _, msg = format_result(ok, code, body)
+                return false, msg
+            end
+        end
+    end
+    return self:_pushStatsFull()
+end
+
+-- Looked-up words (Vocabulary builder) — only when that DB changed since the
+-- last push (or `force`). Returns ok, words-count.
+function Loomera:_pushVocab(force)
+    local path = self:vocabDbPath()
+    checkpoint(path)
+    local mt = file_mtime(path)
+    if not mt then return true, 0 end            -- Vocabulary builder never used
+    local last = tonumber(self.store:readSetting("vocab_mtime")) or 0
+    if not force and mt <= last then return true, 0 end
+    -- The server didn't know /nightly/vocab last time: retry daily, not every sync.
+    local unsupported = tonumber(self.store:readSetting("vocab_unsupported_at")) or 0
+    if not force and os.time() - unsupported < 86400 then return true, 0 end
+    local data = read_file_bytes(path)
+    if not data then return true, 0 end
+    local ok, code, body = self.httpPostMultipart(self:baseUrl() .. "/nightly/vocab", {
+        { name = "file", filename = "vocabulary_builder.sqlite3",
+          content_type = "application/octet-stream", data = data },
+    }, self.sync_token)
+    local n = tonumber(code)
+    if ok and n == 404 then                      -- older server: retry tomorrow / on manual Sync
+        self.store:saveSetting("vocab_unsupported_at", os.time())
+        return true, 0
+    end
+    if ok and n and n >= 200 and n < 300 then
+        self.store:saveSetting("vocab_mtime", mt)
+        self.store:delSetting("vocab_unsupported_at")
+        local j = decode_json(body)
+        return true, (j and tonumber(j.count)) or 0
+    end
+    logger.warn("Loomera: vocabulary push failed:", tostring(code))
+    return false, 0
+end
+
+------------------------------------------------------------------------------
+-- Finished books + ratings (events, queued until they reach the server)
+------------------------------------------------------------------------------
+
+-- Queue a status/rating event. A newer status event for the same book replaces
+-- an older one (finished → "mark as reading" → finished keeps just the last);
+-- ratings collapse the same way. Persisted, so nothing is lost offline.
+function Loomera:queueEvent(ev)
+    local q = self.store:readSetting("pending_events") or {}
+    local is_rating = ev.type == "rating"
+    for i = #q, 1, -1 do
+        if q[i].md5 == ev.md5 and ((q[i].type == "rating") == is_rating) then
+            table.remove(q, i)
+        end
+    end
+    q[#q + 1] = ev
+    while #q > 200 do table.remove(q, 1) end
+    self.store:saveSetting("pending_events", q)
+    pcall(function() self.store:flush() end)
+end
+
+function Loomera:pendingCount()
+    local q = self.store:readSetting("pending_events") or {}
+    return #q
+end
+
+-- Send queued events. Returns ok, sent-count.
+function Loomera:_flushEvents()
+    local q = self.store:readSetting("pending_events") or {}
+    if #q == 0 then return true, 0 end
+    local ok, code = self.httpPostJson(self:baseUrl() .. "/nightly/koreader_event",
+        { events = q }, self.sync_token, 30)
+    local n = tonumber(code)
+    if ok and n and n >= 200 and n < 300 then
+        self.store:saveSetting("pending_events", {})
+        return true, #q
+    end
+    -- Older server: the sidecar push still carries the status; keep the queue.
+    if ok and n == 404 then return true, 0 end
+    return false, 0
 end
 
 ------------------------------------------------------------------------------
@@ -360,7 +611,7 @@ function Loomera:sidecarForFile(file)
     local function candidates_in(dir)
         local names = { "metadata.epub.lua" }
         if ext then names[#names + 1] = "metadata." .. ext:lower() .. ".lua" end
-        for _, n in ipairs(names) do
+        for _i, n in ipairs(names) do
             local candidate = dir .. "/" .. n
             local f = io.open(candidate, "rb")
             if f then f:close(); return candidate end
@@ -419,7 +670,7 @@ function Loomera:knownBookFiles()
     if not ok or not ReadHistory then return files end
     local hist = ReadHistory.hist
     if type(hist) ~= "table" then return files end
-    for _, item in ipairs(hist) do
+    for _i, item in ipairs(hist) do
         local f = item and item.file
         if f and f ~= "" then files[#files + 1] = f end
     end
@@ -432,20 +683,21 @@ end
 
 -- fullSync(opts): opts = { silent=bool, force_all=bool }.
 -- Assumes the caller has already established connectivity (manual path uses
--- goOnlineToRun; periodic path probes reachability first).
+-- goOnlineToRun; automatic paths probe reachability first).
 --
---   * ALWAYS pushes the statistics DB (one small file; idempotent via
---     INSERT OR REPLACE on (start_time,title)).
---   * Pushes per-book highlight sidecars enumerated from ReadHistory. When
---     force_all is false only sidecars whose mtime is newer than the stored
---     "last_sync" timestamp are pushed (incremental); when true EVERY book's
---     sidecar is pushed (full reconcile, the manual "Sync" button).
---   * On overall success stores last_sync = os.time().
+--   1) Queued finish/rating events.
+--   2) Reading stats — delta normally, the full DB when force_all (manual Sync).
+--   3) Highlight sidecars from ReadHistory: only those modified since the last
+--      successful sync, or every one when force_all.
+--   4) Looked-up words, when that DB changed (always on force_all).
+--   On overall success stores last_sync = os.time(). Always records the result
+--   for the menu's status line.
 --
--- Returns { reading_ok=bool, highlight_files=N, errors=N }.
+-- Returns { reading_ok, reading_msg, highlight_files, words, events, errors }.
 function Loomera:fullSync(opts)
     opts = opts or {}
-    local summary = { reading_ok = false, highlight_files = 0, errors = 0 }
+    local summary = { reading_ok = false, reading_msg = "", highlight_files = 0,
+                      words = 0, events = 0, errors = 0 }
     if not self:isConfigured() then
         summary.errors = summary.errors + 1
         return summary
@@ -453,16 +705,23 @@ function Loomera:fullSync(opts)
 
     local last_sync = tonumber(self.store:readSetting("last_sync")) or 0
 
-    -- 1) Reading stats (always).
+    -- 1) Finish / rating events first (they're what you just did).
+    pcall(function()
+        local ok, n = self:_flushEvents()
+        if ok then summary.events = n else summary.errors = summary.errors + 1 end
+    end)
+
+    -- 2) Reading stats.
     local stats_ok = pcall(function()
-        local good = self:_pushStats()
+        local good, msg = self:_pushStats{ full = opts.force_all }
+        summary.reading_msg = msg or ""
         summary.reading_ok = good and true or false
-        if not good then summary.errors = summary.errors + 1 end
+        if good == false then summary.errors = summary.errors + 1 end
     end)
     if not stats_ok then summary.errors = summary.errors + 1 end
 
-    -- 2) Highlights for each known book.
-    for _, file in ipairs(self:knownBookFiles()) do
+    -- 3) Highlights for each known book.
+    for _i, file in ipairs(self:knownBookFiles()) do
         pcall(function()
             local lua_path, book_base = self:sidecarForFile(file)
             if not lua_path then return end -- no sidecar for this book; skip.
@@ -480,11 +739,23 @@ function Loomera:fullSync(opts)
         end)
     end
 
+    -- 4) Vocabulary.
+    pcall(function()
+        local ok, n = self:_pushVocab(opts.force_all)
+        if ok then summary.words = n else summary.errors = summary.errors + 1 end
+    end)
+
+    local now = os.time()
     -- On overall success, advance the incremental watermark.
     if summary.errors == 0 then
-        self.store:saveSetting("last_sync", os.time())
-        pcall(function() self.store:flush() end)
+        self.store:saveSetting("last_sync", now)
     end
+    self.store:saveSetting("last_result", {
+        at = now, errors = summary.errors, reading = summary.reading_msg,
+        highlights = summary.highlight_files, words = summary.words, events = summary.events,
+    })
+    pcall(function() self.store:flush() end)
+    _last_autosync = now
 
     if not opts.silent then
         logger.dbg("Loomera: fullSync", summary.reading_ok, summary.highlight_files, summary.errors)
@@ -498,6 +769,7 @@ function Loomera:manualSync()
     if not self:isConfigured() then return self:promptConfigure() end
     local function run()
         local ok, summary = pcall(function()
+            self:_flushOpenBook()
             return self:fullSync{ silent = false, force_all = true }
         end)
         if not ok or not summary then
@@ -505,12 +777,15 @@ function Loomera:manualSync()
             return
         end
         local reading = summary.reading_ok and _("reading ✓") or _("reading ✗")
+        local extra = ""
+        if summary.words > 0 then extra = extra .. T(_(", %1 words"), tostring(summary.words)) end
+        if summary.events > 0 then extra = extra .. T(_(", %1 status updates"), tostring(summary.events)) end
         if summary.errors == 0 then
-            self:notify(T(_("Loomera: synced — %1, %2 highlight files"),
-                reading, tostring(summary.highlight_files)))
+            self:notify(T(_("Loomera: synced — %1, %2 highlight files%3"),
+                reading, tostring(summary.highlight_files), extra))
         else
-            self:notify(T(_("Loomera: synced with errors — %1, %2 highlight files, %3 error(s)"),
-                reading, tostring(summary.highlight_files), tostring(summary.errors)), 6)
+            self:notify(T(_("Loomera: synced with errors — %1, %2 highlight files%3, %4 error(s)"),
+                reading, tostring(summary.highlight_files), extra, tostring(summary.errors)), 6)
         end
     end
     if not pcall(function() NetworkMgr:goOnlineToRun(run) end) then
@@ -545,7 +820,7 @@ function Loomera:registerCatalog()
         if type(servers) ~= "table" then servers = {} end
 
         -- 1) Already present by URL? Nothing to do — keep it dup-safe.
-        for _, srv in ipairs(servers) do
+        for _i, srv in ipairs(servers) do
             if type(srv) == "table" and srv.url == feed_url then
                 return true
             end
@@ -553,7 +828,7 @@ function Loomera:registerCatalog()
 
         -- 2) An existing "Loomera Library" entry with a stale URL? Update it in
         --    place rather than leaving a dead catalog around.
-        for _, srv in ipairs(servers) do
+        for _i, srv in ipairs(servers) do
             if type(srv) == "table" and srv.title == "Loomera Library" then
                 srv.url = feed_url
                 opds:saveSetting("servers", servers)
@@ -745,34 +1020,445 @@ function Loomera:localVersion()
     return "?"
 end
 
+-- The plugin your own server ships (it updates with Loomera itself). nil when
+-- the server is unreachable or predates self-update.
+function Loomera:_serverManifest(timeout)
+    if not self:isConfigured() then return nil end
+    local ok, code, body = Loomera.httpGet(self:baseUrl() .. "/nightly/koreader-plugin/manifest",
+        timeout or 10, self.sync_token)
+    if ok and tonumber(code) == 200 then
+        local j = decode_json(body)
+        if j and j.version and j.version ~= "" and type(j.files) == "table" and #j.files > 0 then
+            return j
+        end
+    end
+    return nil
+end
+
+local function sha256_hex(data)
+    local ok, sha2 = pcall(require, "ffi/sha2")
+    if ok and type(sha2) == "table" and sha2.sha256 then
+        local ok2, h = pcall(sha2.sha256, data)
+        if ok2 and type(h) == "string" then return h:lower() end
+    end
+    return nil
+end
+
+-- Download every file in the manifest, verify size + SHA-256 + that it compiles,
+-- and only then swap them into the plugin folder. loomera_config.lua (your URL
+-- + token) is never touched. Returns ok, error.
+function Loomera:installUpdate(manifest)
+    local dir = self.path
+    if not dir or dir == "" then return false, _("plugin folder unknown") end
+    local got = {}
+    for _i, f in ipairs(manifest.files) do
+        local name = tostring(f.name or "")
+        if not name:match("^[%w_]+%.lua$") or name == "loomera_config.lua" then
+            return false, T(_("unexpected file %1"), name)
+        end
+        local ok, code, body = Loomera.httpGet(
+            self:baseUrl() .. "/nightly/koreader-plugin/file/" .. name, 30, self.sync_token)
+        if not ok or tonumber(code) ~= 200 or type(body) ~= "string" then
+            return false, T(_("download failed: %1"), name)
+        end
+        if f.size and #body ~= tonumber(f.size) then
+            return false, T(_("incomplete download: %1"), name)
+        end
+        local h = sha256_hex(body)
+        if h and f.sha256 and h ~= tostring(f.sha256):lower() then
+            return false, T(_("checksum mismatch: %1"), name)
+        end
+        -- Compile (NOT run) as a last sanity check before anything is replaced.
+        local compile = loadstring or load
+        if not compile(body, "=" .. name) then
+            return false, T(_("invalid file: %1"), name)
+        end
+        got[#got + 1] = { name = name, data = body }
+    end
+    for _i, g in ipairs(got) do
+        local fh = io.open(dir .. "/" .. g.name .. ".new", "wb")
+        if not fh then return false, _("can't write to the plugin folder") end
+        fh:write(g.data)
+        fh:close()
+    end
+    for _i, g in ipairs(got) do
+        local target = dir .. "/" .. g.name
+        local okr, err = os.rename(target .. ".new", target)
+        if not okr then
+            os.remove(target)
+            okr, err = os.rename(target .. ".new", target)
+            if not okr then return false, tostring(err) end
+        end
+    end
+    return true
+end
+
+function Loomera:_offerUpdate(manifest, localv)
+    local ConfirmBox = require("ui/widget/confirmbox")
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Loomera v%1 is available from your server (you have v%2).\n\n" ..
+            "Install it now? Your server address and token are kept."), manifest.version, localv),
+        ok_text = _("Install"),
+        ok_callback = function()
+            local ok, err = self:installUpdate(manifest)
+            if ok then
+                self.store:saveSetting("installed_version", manifest.version)
+                pcall(function() self.store:flush() end)
+            end
+            if not ok then
+                self:notify(T(_("Loomera: update failed — nothing was changed.\n%1"), tostring(err)), 8)
+            elseif UIManager.askForRestart then
+                UIManager:askForRestart(T(_("Loomera updated to v%1. Restart KOReader now to finish?"),
+                    manifest.version))
+            else
+                self:notify(T(_("Loomera updated to v%1 — restart KOReader to finish."), manifest.version), 8)
+            end
+        end,
+    })
+end
+
 -- Menu entry: "Check for updates". User-initiated, so OK to bring Wi-Fi up.
--- Compares this install's version to the public repo's _meta.lua and shows
--- exactly one InfoMessage (available / up-to-date / error). Never crashes.
+-- Asks your own server first (one tap installs it); otherwise compares with the
+-- public repo and tells you what's newer. Never crashes.
 function Loomera:checkForUpdates()
     local function run()
-        local ok, code, body = Loomera.httpGet(UPDATE_META_URL, 10)
-        if not ok or code ~= 200 then
-            self:notify(T(_("Loomera: couldn't check for updates\n%1"), tostring(code)), 5)
-            return
-        end
-        local remote = parse_meta_version(body)
         local localv = self:localVersion()
-        if not remote then
-            self:notify(_("Loomera: couldn't read the latest version"), 5)
-            return
+        local m = self:_serverManifest()
+        if m and version_gt(m.version, localv) then
+            return self:_offerUpdate(m, localv)
         end
-        if version_gt(remote, localv) then
-            self:notify(T(_("Loomera: update available — v%1 (you have v%2).\n" ..
-                "Get it at %3 — or re-download from your server's Setup page\n" ..
-                "(Books & e-reader) to keep your URL + token."),
-                remote, localv, REPO_URL), 12)
-        else
+        local ok, code, body = Loomera.httpGet(UPDATE_META_URL, 10)
+        local remote = ok and tonumber(code) == 200 and parse_meta_version(body) or nil
+        if remote and version_gt(remote, localv) then
+            self:notify(T(_("Loomera: v%1 is out (you have v%2).\n" ..
+                "Update Loomera on your server, then check again here to install it in one tap — " ..
+                "or get it from %3"), remote, localv, REPO_URL), 12)
+        elseif remote or m then
             self:notify(T(_("Loomera: up to date (v%1)."), localv), 4)
+        else
+            self:notify(T(_("Loomera: couldn't check for updates\n%1"), tostring(code)), 5)
         end
     end
     if not pcall(function() NetworkMgr:goOnlineToRun(run) end) then
         self:notify(_("Loomera: could not connect to Wi-Fi"), 5)
     end
+end
+
+function Loomera:autoUpdateEnabled()
+    return self.store:readSetting("auto_update") ~= false      -- on unless turned off
+end
+
+-- Once a day on an automatic sync: if your server has a newer plugin, install it
+-- in the background (same verified download as "Check for updates"; the running
+-- copy is already in memory, so the new one simply takes over at the next
+-- KOReader restart). With auto-update off — or if the install fails — just say
+-- an update is available (once per version).
+function Loomera:_maybeAutoUpdate()
+    local now = os.time()
+    local last = tonumber(self.store:readSetting("last_update_check")) or 0
+    if now - last < self.UPDATE_CHECK_EVERY then return end
+    self.store:saveSetting("last_update_check", now)
+    pcall(function() self.store:flush() end)
+    local m = self:_serverManifest(8)
+    if not m or not version_gt(m.version, self:localVersion()) then return end
+    -- Already installed, waiting for a restart (the old code is what's running).
+    if self.store:readSetting("installed_version") == m.version then return end
+    if self:autoUpdateEnabled() then
+        local ok = self:installUpdate(m)
+        if ok then
+            self.store:saveSetting("installed_version", m.version)
+            pcall(function() self.store:flush() end)
+            self:notify(T(_("Loomera updated to v%1 — it takes effect the next time KOReader restarts."),
+                m.version), 6)
+            return
+        end
+    end
+    if self.store:readSetting("notified_version") ~= m.version then
+        self.store:saveSetting("notified_version", m.version)
+        pcall(function() self.store:flush() end)
+        self:notify(T(_("Loomera v%1 is available — Tools → Loomera → Check for updates."), m.version), 6)
+    end
+end
+
+------------------------------------------------------------------------------
+-- Periodicals: magazine issues your server publishes (one EPUB per article) are
+-- mirrored into <home folder>/Periodicals/<Publication>/<Issue>/. An issue that
+-- leaves the server's list is removed from the device after its highlights are
+-- pushed. A server without the endpoint (404) simply has the feature off.
+--   GET /nightly/koreader/periodicals/manifest → {issues:[{path, files:[{name,size}]}]}
+--   GET /nightly/koreader/periodicals/file?p=<path>/<name>
+------------------------------------------------------------------------------
+
+local PERIODICALS_DIR = "Periodicals"
+
+local function lfs_mod()
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok or not lfs then ok, lfs = pcall(require, "lfs") end
+    return ok and lfs or nil
+end
+
+local function url_escape(s)
+    return (tostring(s):gsub("[^%w%-%._~/]", function(c)
+        return string.format("%%%02X", c:byte())
+    end))
+end
+
+-- A manifest path/name must stay inside Periodicals/: no "..", no absolute paths.
+local function safe_rel(s)
+    return type(s) == "string" and s ~= "" and not s:find("%.%.") and s:sub(1, 1) ~= "/"
+        and not s:find("\\", 1, true)
+end
+
+local function mkdir_p(lfs, path)
+    local acc = ""
+    for part in path:gmatch("[^/]+") do
+        acc = acc .. "/" .. part
+        if lfs.attributes(acc, "mode") ~= "directory" then lfs.mkdir(acc) end
+    end
+    return lfs.attributes(path, "mode") == "directory"
+end
+
+local function rm_rf(lfs, path)
+    if lfs.attributes(path, "mode") == "directory" then
+        for entry in lfs.dir(path) do
+            if entry ~= "." and entry ~= ".." then rm_rf(lfs, path .. "/" .. entry) end
+        end
+        lfs.rmdir(path)
+    else
+        os.remove(path)
+    end
+end
+
+function Loomera:periodicalsRoot()
+    local home
+    pcall(function() home = G_reader_settings:readSetting("home_dir") end)
+    if not home or home == "" then
+        pcall(function() home = require("apps/filemanager/filemanagerutil").getDefaultDir() end)
+    end
+    if not home or home == "" then return nil end
+    return (home:gsub("/+$", "")) .. "/" .. PERIODICALS_DIR
+end
+
+-- Stream a GET straight to a file (articles can be a few MB; never buffer them).
+function Loomera.httpDownload(url, dest, token, timeout)
+    local is_https = url:lower():match("^https://") ~= nil
+    local ok, httpmod = pcall(require, is_https and "ssl.https" or "socket.http")
+    local ok2, ltn12 = pcall(require, "ltn12")
+    if not ok or not httpmod or not ok2 or not ltn12 then return false, "no-http" end
+    local fh = io.open(dest, "wb")
+    if not fh then return false, "open" end
+    local prev = httpmod.TIMEOUT
+    httpmod.TIMEOUT = timeout or 60
+    local okr, r, code = pcall(httpmod.request, {
+        url = url, method = "GET",
+        headers = (token and token ~= "") and { Authorization = "Bearer " .. token } or {},
+        sink = ltn12.sink.file(fh),          -- closes fh when done
+    })
+    httpmod.TIMEOUT = prev
+    if not okr or r == nil then pcall(function() fh:close() end); return false, tostring(code or r) end
+    return tonumber(code) == 200, code
+end
+
+-- Push the highlights of every article in an issue folder before it is deleted.
+-- Returns false if any push failed (then the issue is kept for the next run).
+function Loomera:_pushIssueSidecars(lfs, dir)
+    local all_ok = true
+    for entry in lfs.dir(dir) do
+        if entry:lower():match("%.epub$") then
+            local lua_path, book_base = self:sidecarForFile(dir .. "/" .. entry)
+            if lua_path and not self:_pushOneSidecar(lua_path, book_base) then all_ok = false end
+        end
+    end
+    return all_ok
+end
+
+-- Returns { new_issues, files, removed, errors } or nil, reason.
+function Loomera:syncPeriodicals()
+    local lfs = lfs_mod()
+    local root = self:periodicalsRoot()
+    if not lfs or not root then return nil, _("no home folder set") end
+    local ok, code, body = self.httpGet(self:baseUrl() .. "/nightly/koreader/periodicals/manifest",
+        15, self.sync_token)
+    if not ok then return nil, tostring(body or code) end
+    if tonumber(code) == 404 then return nil, "off" end
+    local j = tonumber(code) == 200 and decode_json(body)
+    if type(j) ~= "table" or type(j.issues) ~= "table" then return nil, T(_("server error (%1)"), tostring(code)) end
+
+    local res = { new_issues = 0, files = 0, articles = 0, removed = 0, errors = 0,
+                  root = root, issues = 0, on_device = 0 }
+    local wanted, pubs = {}, {}
+    local open_file = self.ui and self.ui.document and self.ui.document.file
+
+    for _i, issue in ipairs(j.issues) do
+        if safe_rel(issue.path) and type(issue.files) == "table" then
+            wanted[issue.path] = true
+            pubs[issue.path:match("^[^/]+")] = true
+            local dir = root .. "/" .. issue.path
+            local fresh = lfs.attributes(dir, "mode") ~= "directory"
+            res.issues = res.issues + 1
+            local got = 0
+            if mkdir_p(lfs, dir) then
+                for _k, f in ipairs(issue.files) do
+                    if safe_rel(f.name) and not f.name:find("/", 1, true) then
+                        -- the issue cover becomes a hidden .cover.jpg: KOReader uses it as the
+                        -- folder's cover without listing it as a document
+                        local dest = dir .. "/" .. (f.name:match("^cover%.") and ("." .. f.name) or f.name)
+                        if lfs.attributes(dest, "size") ~= tonumber(f.size) then
+                            local tmp = dest .. ".part"
+                            local good, dl_code = self.httpDownload(self:baseUrl()
+                                .. "/nightly/koreader/periodicals/file?p="
+                                .. url_escape(issue.path .. "/" .. f.name), tmp, self.sync_token, 120)
+                            if good and lfs.attributes(tmp, "size") == tonumber(f.size) then
+                                os.rename(tmp, dest)
+                                got = got + 1
+                                if dest:lower():match("%.epub$") then res.articles = res.articles + 1 end
+                            else
+                                os.remove(tmp)
+                                res.errors = res.errors + 1
+                                res.why = res.why or T(_("download of %1 failed (%2)"), f.name, tostring(dl_code))
+                            end
+                        end
+                    end
+                end
+            else
+                res.errors = res.errors + 1
+                res.why = res.why or T(_("couldn't create folder %1"), dir)
+            end
+            res.files = res.files + got
+            pcall(function()
+                for entry in lfs.dir(dir) do
+                    if entry:lower():match("%.epub$") then res.on_device = res.on_device + 1 end
+                end
+            end)
+            if fresh and got > 0 then res.new_issues = res.new_issues + 1 end
+        end
+    end
+
+    -- Remove issues the server no longer lists — only for publications it still
+    -- lists, never when the list is empty, never the one that's open, and only
+    -- once its highlights are safely on the server.
+    if next(wanted) and lfs.attributes(root, "mode") == "directory" then
+        for pub in pairs(pubs) do
+            local pdir = root .. "/" .. pub
+            if lfs.attributes(pdir, "mode") == "directory" then
+                for issue in lfs.dir(pdir) do
+                    local rel = pub .. "/" .. issue
+                    local idir = pdir .. "/" .. issue
+                    if issue ~= "." and issue ~= ".." and not wanted[rel]
+                            and lfs.attributes(idir, "mode") == "directory"
+                            and not (open_file and open_file:sub(1, #idir + 1) == idir .. "/") then
+                        if self:_pushIssueSidecars(lfs, idir) then
+                            rm_rf(lfs, idir)
+                            res.removed = res.removed + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if res.files > 0 or res.removed > 0 then
+        pcall(function()
+            local FileManager = require("apps/filemanager/filemanager")
+            if FileManager.instance then FileManager.instance:onRefresh() end
+        end)
+    end
+    return res
+end
+
+local function periodicals_message(res)
+    if res.new_issues > 0 then
+        return T(_("Periodicals: %1 new issue(s) in Periodicals/ (%2 articles)"), res.new_issues, res.articles)
+    elseif res.articles > 0 then
+        return T(_("Periodicals: %1 article(s) downloaded"), res.articles)
+    end
+    return nil
+end
+
+-- Automatic (Wi-Fi came up): at most every PERIODICALS_EVERY seconds; only says
+-- something when a new issue arrived.
+function Loomera:_maybePeriodicals()
+    local now = os.time()
+    local last = tonumber(self.store:readSetting("last_periodicals")) or 0
+    if now - last < self.PERIODICALS_EVERY then return end
+    local res = self:syncPeriodicals()
+    if not res then return end
+    if res.errors == 0 then
+        self.store:saveSetting("last_periodicals", now)
+        pcall(function() self.store:flush() end)
+    end
+    local msg = periodicals_message(res)
+    if msg then self:notify(msg, 5) end
+end
+
+-- Menu entry: "Download periodicals". OK to bring Wi-Fi up.
+function Loomera:manualPeriodicals()
+    if not self:isConfigured() then return self:promptConfigure() end
+    NetworkMgr:goOnlineToRun(function()
+        local msg = _("Loomera: downloading periodicals…")
+        local busy = InfoMessage:new{ text = msg }
+        UIManager:show(busy)
+        UIManager:forceRePaint()
+        local okc, res, why = pcall(function() return self:syncPeriodicals() end)
+        UIManager:close(busy)
+        if not okc then
+            return self:notify(T(_("Periodicals failed:\n%1"), tostring(res)), 6)
+        end
+        if not res then
+            if why == "off" then
+                return self:notify(_("Your server doesn't publish any periodicals."), 5)
+            end
+            return self:notify(T(_("Periodicals failed:\n%1"), tostring(why)), 6)
+        end
+        self.store:saveSetting("last_periodicals", os.time())
+        pcall(function() self.store:flush() end)
+        local out = periodicals_message(res) or _("Periodicals are up to date.")
+        out = out .. "\n" .. T(_("%1 issue(s), %2 articles in:\n%3"), res.issues, res.on_device, res.root)
+        if res.removed > 0 then out = out .. "\n" .. T(_("Removed %1 old issue(s)."), res.removed) end
+        if res.errors > 0 then
+            out = out .. "\n" .. T(_("%1 problem(s): %2"), res.errors, tostring(res.why or "?"))
+        end
+        self:notify(out, 5)
+    end)
+end
+
+------------------------------------------------------------------------------
+-- Status line (menu)
+------------------------------------------------------------------------------
+
+local function fmt_when(t)
+    if not t or t == 0 then return "" end
+    if os.date("%Y-%m-%d", t) == os.date("%Y-%m-%d") then return os.date("%H:%M", t) end
+    return os.date("%d %b %H:%M", t)
+end
+
+function Loomera:statusLine()
+    local r = self.store:readSetting("last_result")
+    local pending = self:pendingCount()
+    local tail = pending > 0 and T(_(" · %1 waiting"), pending) or ""
+    if type(r) ~= "table" or not r.at then
+        return _("Not synced yet") .. tail
+    end
+    if (tonumber(r.errors) or 0) > 0 then
+        return T(_("Last sync %1 · %2 error(s)"), fmt_when(r.at), r.errors) .. tail
+    end
+    return T(_("Last sync %1 ✓"), fmt_when(r.at)) .. tail
+end
+
+function Loomera:showStatus()
+    local r = self.store:readSetting("last_result") or {}
+    local lines = { self:statusLine(), "" }
+    if r.at then
+        lines[#lines + 1] = T(_("Reading: %1"), r.reading ~= "" and r.reading or "—")
+        lines[#lines + 1] = T(_("Highlight files: %1"), r.highlights or 0)
+        lines[#lines + 1] = T(_("Words: %1"), r.words or 0)
+        lines[#lines + 1] = T(_("Status updates: %1"), r.events or 0)
+    end
+    local lf = tonumber(self.store:readSetting("last_full_stats")) or 0
+    if lf > 0 then lines[#lines + 1] = T(_("Last full reconcile: %1"), fmt_when(lf)) end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = _("Syncs automatically when Wi-Fi connects, on sleep and when you close a book.")
+    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
 end
 
 ------------------------------------------------------------------------------
@@ -784,6 +1470,12 @@ function Loomera:addToMainMenu(menu_items)
         text = _("Loomera"),
         sub_item_table = {
             {
+                text_func = function() return self:statusLine() end,
+                keep_menu_open = true,
+                callback = function() self:showStatus() end,
+                separator = true,
+            },
+            {
                 text = _("Sync"),
                 callback = function() self:manualSync() end,
             },
@@ -792,9 +1484,22 @@ function Loomera:addToMainMenu(menu_items)
                 callback = function() self:openOPDS() end,
             },
             {
+                text = _("Download periodicals"),
+                callback = function() self:manualPeriodicals() end,
+            },
+            {
                 text = _("Check for updates"),
                 keep_menu_open = true,
                 callback = function() self:checkForUpdates() end,
+            },
+            {
+                text = _("Install updates automatically"),
+                checked_func = function() return self:autoUpdateEnabled() end,
+                keep_menu_open = true,
+                callback = function()
+                    self.store:saveSetting("auto_update", not self:autoUpdateEnabled())
+                    pcall(function() self.store:flush() end)
+                end,
             },
             {
                 text = _("Settings / About"),
@@ -805,8 +1510,8 @@ function Loomera:addToMainMenu(menu_items)
                     local server = self.server_url ~= "" and self.server_url
                         or _("(not set)")
                     local lines = {
-                        _("Loomera replaces Syncthing by pushing your reading"),
-                        _("stats + highlights to your own server."),
+                        _("Loomera syncs your reading, highlights, finished"),
+                        _("books + ratings and looked-up words to your own server."),
                         "",
                         T(_("Version: %1"), self:localVersion()),
                         T(_("Server: %1"), server),
@@ -868,24 +1573,185 @@ end
 -- Sync on sleep / power-off (debounced, opportunistic — never forces Wi-Fi)
 ------------------------------------------------------------------------------
 
--- Best-effort push fired when a book closes or the device sleeps / powers off.
--- Debounced and fully guarded; only syncs if the server is ALREADY reachable,
--- so it never blocks close/suspend or brings up Wi-Fi. (Routine syncing is now
--- this + the manual "Sync" button — there is no background 5-minute task.)
-function Loomera:_autoSync()
+-- Ask KOReader to write the open book's state to disk: the sidecar (position,
+-- status, highlights) and — via the SaveSettings event — the Statistics plugin's
+-- in-memory page times. Without this a sync while reading sends stale data.
+function Loomera:_flushOpenBook()
+    local ui = self.ui
+    if ui and ui.document and type(ui.saveSettings) == "function" then
+        pcall(function() ui:saveSettings() end)
+    end
+end
+
+-- Best-effort automatic push (Wi-Fi up, sleep, power-off, book closed, book
+-- finished). Debounced across instances and fully guarded; only syncs when the
+-- server is ALREADY reachable, so it never brings Wi-Fi up or blocks for long.
+-- opts = { force = bypass the debounce, flush = false to skip the book flush }.
+-- Also checks (daily) for a plugin update from your server.
+function Loomera:_autoSync(opts)
+    opts = opts or {}
     if not self:isConfigured() then return end
     local now = os.time()
-    if now - (self._last_autosync or 0) < self.AUTOSYNC_DEBOUNCE then return end
-    self._last_autosync = now
+    if not opts.force and now - _last_autosync < self.AUTOSYNC_DEBOUNCE then return end
+    _last_autosync = now
     pcall(function()
         if self:isServerReachable() then
+            if opts.flush ~= false then self:_flushOpenBook() end
             self:fullSync{ silent = true, force_all = false }
+            self:_maybeAutoUpdate()          -- throttled to once a day
+            if opts.periodicals then self:_maybePeriodicals() end
         end
     end)
 end
 
+-- Soon after an action worth syncing right away (finished / rated a book).
+function Loomera:_syncSoon()
+    UIManager:scheduleIn(1, function() self:_autoSync{ force = true } end)
+end
+
+------------------------------------------------------------------------------
+-- Finished books: catch "Mark as finished" (end-of-book pop-up, auto-mark, the
+-- Book status screen) and ask for a star rating.
+------------------------------------------------------------------------------
+
+function Loomera:_bookSummary()
+    local ds = self.ui and self.ui.doc_settings
+    if not ds then return nil end
+    return ds:readSetting("summary") or {}
+end
+
+function Loomera:_bookIdentity()
+    local ds = self.ui.doc_settings
+    local props = self.ui.doc_props or ds:readSetting("doc_props") or {}
+    local title = props.display_title or props.title or ""
+    if title == "" and self.ui.document and self.ui.document.file then
+        title = strip_ext(basename(self.ui.document.file)) or ""
+    end
+    return { md5 = ds:readSetting("partial_md5_checksum") or "", title = title,
+             authors = props.authors or "" }
+end
+
+function Loomera:_installStatusHooks()
+    local rs = self.ui and self.ui.status
+    if not rs or rs._loomera_hooked then return end
+    rs._loomera_hooked = true
+    local s0 = self:_bookSummary() or {}
+    self._seen_status, self._seen_rating = s0.status, s0.rating
+    local plugin = self
+    -- Instance-level wrappers (this ReaderStatus only; KOReader's code is untouched).
+    if type(rs.markBook) == "function" then
+        local orig = rs.markBook
+        rs.markBook = function(this, ...)
+            local r = orig(this, ...)
+            pcall(function() plugin:_onStatusMaybeChanged() end)
+            return r
+        end
+    end
+    if type(rs.onShowBookStatus) == "function" then
+        local orig2 = rs.onShowBookStatus
+        rs.onShowBookStatus = function(this, close_callback, ...)
+            return orig2(this, function(...)
+                if close_callback then close_callback(...) end
+                pcall(function() plugin:_onStatusMaybeChanged() end)
+            end, ...)
+        end
+    end
+end
+
+function Loomera:_onStatusMaybeChanged()
+    -- Magazine articles (Periodicals/) aren't books: no finish events, no star prompt.
+    local file = self.ui and self.ui.document and self.ui.document.file
+    if file and file:find("/" .. PERIODICALS_DIR .. "/", 1, true) then return end
+    local s = self:_bookSummary()
+    if not s then return end
+    local id = self:_bookIdentity()
+    if id.md5 == "" then return end
+    local now = os.time()
+    local finished = s.status == "complete" and self._seen_status ~= "complete"
+    local unfinished = self._seen_status == "complete" and s.status ~= "complete"
+    local rated = s.rating and s.rating ~= self._seen_rating
+    self._seen_status, self._seen_rating = s.status, s.rating
+    if finished then
+        -- Queue it right away (dated now) so it's never lost, then ask for stars.
+        self:queueEvent{ type = "finished", md5 = id.md5, title = id.title,
+                         authors = id.authors, at = now, rating = s.rating }
+        if s.rating then
+            self:_syncSoon()
+        else
+            UIManager:scheduleIn(0.5, function() self:_askRating(id, now) end)
+        end
+    elseif unfinished then
+        self:queueEvent{ type = "reading", md5 = id.md5, title = id.title,
+                         authors = id.authors, at = now }
+        self:_syncSoon()
+    elseif rated then
+        self:queueEvent{ type = "rating", md5 = id.md5, at = now, rating = s.rating }
+        self:_syncSoon()
+    end
+end
+
+function Loomera:_askRating(id, at)
+    local ButtonDialog = require("ui/widget/buttondialog")
+    local dialog
+    local function done(n)
+        if dialog then UIManager:close(dialog); dialog = nil end
+        if n then
+            local s = self:_bookSummary()
+            if s then
+                s.rating = n
+                self._seen_rating = n
+                pcall(function()
+                    self.ui.doc_settings:saveSetting("summary", s)
+                    self.ui.doc_settings:flush()
+                end)
+                pcall(function()
+                    require("ui/widget/booklist").setBookInfoCacheProperty(self.ui.document.file, "rating", n)
+                end)
+            end
+            self:queueEvent{ type = "finished", md5 = id.md5, title = id.title,
+                             authors = id.authors, at = at, rating = n }
+        end
+        self:_syncSoon()
+    end
+    local function star(n)
+        return { text = string.rep("★", n), callback = function() done(n) end }
+    end
+    dialog = ButtonDialog:new{
+        title = T(_("Finished %1!\nHow would you rate it?"),
+            id.title ~= "" and ("“" .. id.title .. "”") or _("this book")),
+        title_align = "center",
+        buttons = {
+            { star(1), star(2), star(3) },
+            { star(4), star(5) },
+            { { text = _("Not now"), callback = function() done(nil) end } },
+        },
+        tap_close_callback = function() dialog = nil; done(nil) end,
+    }
+    UIManager:show(dialog)
+end
+
+------------------------------------------------------------------------------
+-- Events
+------------------------------------------------------------------------------
+
+function Loomera:onReaderReady()
+    pcall(function() self:_installStatusHooks() end)
+end
+
+-- Wi-Fi just came up (for any reason): sync shortly after, once. Doesn't return
+-- true, so other plugins still see the event.
+function Loomera:onNetworkConnected()
+    if not self:isConfigured() or self._wifi_sync_scheduled then return end
+    self._wifi_sync_scheduled = true
+    UIManager:scheduleIn(self.WIFI_SYNC_DELAY, function()
+        self._wifi_sync_scheduled = false
+        self:_autoSync{ periodicals = true }
+    end)
+end
+
 function Loomera:onCloseDocument()
-    self:_autoSync()
+    -- ReaderUI has already saved the book's state before this event.
+    self:_autoSync{ flush = false }
 end
 
 function Loomera:onSuspend()
