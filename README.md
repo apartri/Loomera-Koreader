@@ -29,6 +29,7 @@ Under **Tools → Loomera**:
 
 - **Sync** — full reconcile (reading stats + all highlight sidecars), idempotent.
 - **Browse my library** — open your Loomera/Calibre OPDS catalog.
+- **Display mode** — turns the e-reader into a landscape Life Calendar display: last week vs this week (avg sleep, reading time, top genre, running/swimming/cycling distance, avg steps, resting heart rate), refreshed daily at noon. Tap, press Back or sleep the device to leave.
 - **Check for updates** — fetch the latest version from this repo and report whether a newer plugin is available. To update, re-download from your server's **Books & e-reader** setup page (keeps your URL + token), or pull the new `loomera.koplugin/` from here.
 - **Settings / About** — shows the plugin version + server, and lets you edit the URL / token on-device.
 

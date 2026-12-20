@@ -1488,6 +1488,11 @@ function Loomera:addToMainMenu(menu_items)
                 callback = function() self:manualPeriodicals() end,
             },
             {
+                text = _("Display mode"),
+                help_text = _("Show last week and this week from your Life Calendar on the screen, in landscape. Refreshes daily at noon. Tap, press Back or sleep the device to leave."),
+                callback = function() self:enterDisplay() end,
+            },
+            {
                 text = _("Check for updates"),
                 keep_menu_open = true,
                 callback = function() self:checkForUpdates() end,
@@ -1762,6 +1767,15 @@ end
 function Loomera:onPowerOff()
     -- And when the device is turned off.
     self:_autoSync()
+end
+
+-- Display mode (loomera_display.lua). Guarded: a missing/broken file must never
+-- stop the plugin loading.
+pcall(function() require("loomera_display").install(Loomera, decode_json) end)
+if not Loomera.enterDisplay then
+    function Loomera:enterDisplay()
+        UIManager:show(InfoMessage:new{ text = _("Display mode isn't available in this plugin build.") })
+    end
 end
 
 return Loomera
