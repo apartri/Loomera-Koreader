@@ -17,6 +17,7 @@ wake; the display only comes back when chosen from the menu again.
 local Blitbuffer = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
+local Event = require("ui/event")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
@@ -189,6 +190,22 @@ function DisplayView:onShow() UIManager:setDirty(self, "full") end
 -- plugin methods (mixed into the Loomera plugin by M.install)
 ------------------------------------------------------------------------------
 
+-- Rotate the way KOReader itself does: a SetRotationMode event, which the file
+-- browser (FileManager:onSetRotationMode → reinit) and the reader
+-- (ReaderView:onSetRotationMode → SetDimensions/onScreenResize) handle by
+-- re-laying themselves out. Rotating the Screen directly skips that and leaves
+-- them laid out for the wrong orientation after we rotate back.
+local function set_rotation(mode)
+    if mode == nil or type(Screen.getRotationMode) ~= "function" then return end
+    if Screen:getRotationMode() == mode then return end
+    UIManager:broadcastEvent(Event:new("SetRotationMode", mode))
+    if Screen:getRotationMode() ~= mode and type(Screen.setRotationMode) == "function" then
+        -- Nothing handled it (unexpected): rotate and force a full repaint.
+        Screen:setRotationMode(mode)
+        UIManager:onRotation()
+    end
+end
+
 local function seconds_to_noon()
     local now = os.time()
     local t = os.date("*t", now)
@@ -285,9 +302,9 @@ function M.install(Loomera, decode_json)
         if not self:isConfigured() then return self:promptConfigure() end
         -- Landscape: rotate a quarter turn if the screen is upright now.
         self._display_rot = nil
-        if Screen:getWidth() < Screen:getHeight() and type(Screen.setRotationMode) == "function" then
+        if Screen:getWidth() < Screen:getHeight() and type(Screen.getRotationMode) == "function" then
             self._display_rot = Screen:getRotationMode()
-            Screen:setRotationMode((self._display_rot + 1) % 4)
+            set_rotation((self._display_rot + 1) % 4)
         end
         -- Stay up while displaying (auto-suspend / standby paused).
         self._display_prev_pause = PluginShare.pause_auto_suspend
@@ -311,10 +328,9 @@ function M.install(Loomera, decode_json)
         if self._display_standby and type(UIManager.allowStandby) == "function" then UIManager:allowStandby() end
         self._display_standby = nil
         UIManager:close(view)
-        if self._display_rot ~= nil then
-            Screen:setRotationMode(self._display_rot)
-            self._display_rot = nil
-        end
+        local rot = self._display_rot
+        self._display_rot = nil
+        if rot ~= nil then set_rotation(rot) end
         UIManager:setDirty("all", "full")
     end
 end

@@ -1498,38 +1498,47 @@ function Loomera:addToMainMenu(menu_items)
                 callback = function() self:checkForUpdates() end,
             },
             {
-                text = _("Install updates automatically"),
-                checked_func = function() return self:autoUpdateEnabled() end,
-                keep_menu_open = true,
-                callback = function()
-                    self.store:saveSetting("auto_update", not self:autoUpdateEnabled())
-                    pcall(function() self.store:flush() end)
-                end,
-            },
-            {
-                text = _("Settings / About"),
-                keep_menu_open = true,
-                callback = function()
-                    local where = self.from_wizard and _("from wizard config")
-                        or _("on-device settings")
-                    local server = self.server_url ~= "" and self.server_url
-                        or _("(not set)")
-                    local lines = {
-                        _("Loomera syncs your reading, highlights, finished"),
-                        _("books + ratings and looked-up words to your own server."),
-                        "",
-                        T(_("Version: %1"), self:localVersion()),
-                        T(_("Server: %1"), server),
-                        T(_("Config source: %1"), where),
-                        T(_("Token: %1"), self.sync_token ~= "" and _("set") or _("(not set)")),
-                        "",
-                        _("Tap below to edit the server URL / token."),
-                    }
-                    UIManager:show(InfoMessage:new{
-                        text = table.concat(lines, "\n"),
-                        dismiss_callback = function() self:showSettingsDialog() end,
-                    })
-                end,
+                text = _("Settings"),
+                sub_item_table = {
+                    {
+                        text = _("Install updates automatically"),
+                        help_text = _("When the device is on Wi-Fi, install new plugin versions from your Loomera server without asking."),
+                        checked_func = function() return self:autoUpdateEnabled() end,
+                        keep_menu_open = true,
+                        callback = function()
+                            self.store:saveSetting("auto_update", not self:autoUpdateEnabled())
+                            pcall(function() self.store:flush() end)
+                        end,
+                        separator = true,
+                    },
+                    {
+                        text = _("Server address and sync token"),
+                        keep_menu_open = true,
+                        callback = function() self:showSettingsDialog() end,
+                    },
+                    {
+                        text = _("About"),
+                        keep_menu_open = true,
+                        callback = function()
+                            local where = self.from_wizard and _("from wizard config")
+                                or _("on-device settings")
+                            local server = self.server_url ~= "" and self.server_url
+                                or _("(not set)")
+                            UIManager:show(InfoMessage:new{
+                                text = table.concat({
+                                    _("Loomera syncs your reading, highlights, finished"),
+                                    _("books + ratings and looked-up words to your own server."),
+                                    "",
+                                    T(_("Version: %1"), self:localVersion()),
+                                    T(_("Server: %1"), server),
+                                    T(_("Config source: %1"), where),
+                                    T(_("Token: %1"), self.sync_token ~= "" and _("set") or _("(not set)")),
+                                    T(_("Automatic updates: %1"), self:autoUpdateEnabled() and _("on") or _("off")),
+                                }, "\n"),
+                            })
+                        end,
+                    },
+                },
             },
         },
     }
