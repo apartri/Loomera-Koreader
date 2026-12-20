@@ -1,8 +1,8 @@
 --[[
 Loomera — KOReader plugin.
 
-Syncs reading sessions, highlights, finished books (+ your star rating) and the
-words you look up to a self-hosted Loomera server, and browses its OPDS library.
+Syncs reading sessions, highlights and finished books (+ your star rating) to a
+self-hosted Loomera server, and browses its OPDS library.
 Designed to REPLACE Syncthing: every network call is pcall-guarded and surfaces a
 clear InfoMessage on failure so it can never crash KOReader.
 
@@ -20,12 +20,15 @@ Server contract (all POSTs/GETs except /opds carry  Authorization: Bearer <token
   POST /nightly/reading        multipart statistics.sqlite3 — the full reconcile
   POST /nightly/highlights     multipart metadata.epub.lua + book=<base name>
   POST /nightly/koreader_event JSON {events:[...]}  finished / reading / rating
-  POST /nightly/vocab          multipart vocabulary_builder.sqlite3
   GET  /nightly/koreader-plugin/manifest|file/<name>   self-update
   GET  /nightly/koreader/periodicals/manifest|file    magazine issues → Periodicals/
   GET  /opds                   OPDS catalog (no auth)
 Older servers without the newer endpoints are detected (404) and the plugin falls
 back to the full upload, so a new plugin is safe against an old server.
+
+Per-install add-ons: if the server ships an optional loomera_local.lua (a file a
+server's own extension adds to its self-update manifest), it's loaded at the end
+of this file and may add sync steps via Loomera.sync_hooks. Stock servers ship none.
 ]]--
 
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -57,6 +60,8 @@ local Loomera = WidgetContainer:extend{
     -- Short timeout (seconds) for the reachability probe so the sleep-sync
     -- never blocks the UI when the server is down / out of range.
     PROBE_TIMEOUT = 4,
+    -- Extra sync steps added by an optional per-install loomera_local.lua.
+    sync_hooks = {},
     -- Seconds to wait after Wi-Fi connects before syncing (DNS/DHCP settle).
     WIFI_SYNC_DELAY = 5,
     -- Full stats reconcile at least this often (the rest are delta pushes).
@@ -380,10 +385,6 @@ function Loomera:statsDbPath()
     return DataStorage:getSettingsDir() .. "/statistics.sqlite3"
 end
 
-function Loomera:vocabDbPath()
-    return DataStorage:getSettingsDir() .. "/vocabulary_builder.sqlite3"
-end
-
 local function sqlite_mod()
     local ok, SQ3 = pcall(require, "lua-ljsqlite3/init")
     if ok and SQ3 and SQ3.open then return SQ3 end
@@ -514,39 +515,6 @@ function Loomera:_pushStats(opts)
         end
     end
     return self:_pushStatsFull()
-end
-
--- Looked-up words (Vocabulary builder) — only when that DB changed since the
--- last push (or `force`). Returns ok, words-count.
-function Loomera:_pushVocab(force)
-    local path = self:vocabDbPath()
-    checkpoint(path)
-    local mt = file_mtime(path)
-    if not mt then return true, 0 end            -- Vocabulary builder never used
-    local last = tonumber(self.store:readSetting("vocab_mtime")) or 0
-    if not force and mt <= last then return true, 0 end
-    -- The server didn't know /nightly/vocab last time: retry daily, not every sync.
-    local unsupported = tonumber(self.store:readSetting("vocab_unsupported_at")) or 0
-    if not force and os.time() - unsupported < 86400 then return true, 0 end
-    local data = read_file_bytes(path)
-    if not data then return true, 0 end
-    local ok, code, body = self.httpPostMultipart(self:baseUrl() .. "/nightly/vocab", {
-        { name = "file", filename = "vocabulary_builder.sqlite3",
-          content_type = "application/octet-stream", data = data },
-    }, self.sync_token)
-    local n = tonumber(code)
-    if ok and n == 404 then                      -- older server: retry tomorrow / on manual Sync
-        self.store:saveSetting("vocab_unsupported_at", os.time())
-        return true, 0
-    end
-    if ok and n and n >= 200 and n < 300 then
-        self.store:saveSetting("vocab_mtime", mt)
-        self.store:delSetting("vocab_unsupported_at")
-        local j = decode_json(body)
-        return true, (j and tonumber(j.count)) or 0
-    end
-    logger.warn("Loomera: vocabulary push failed:", tostring(code))
-    return false, 0
 end
 
 ------------------------------------------------------------------------------
@@ -689,15 +657,15 @@ end
 --   2) Reading stats — delta normally, the full DB when force_all (manual Sync).
 --   3) Highlight sidecars from ReadHistory: only those modified since the last
 --      successful sync, or every one when force_all.
---   4) Looked-up words, when that DB changed (always on force_all).
+--   4) Any per-install add-on steps (Loomera.sync_hooks; empty in a stock plugin).
 --   On overall success stores last_sync = os.time(). Always records the result
 --   for the menu's status line.
 --
--- Returns { reading_ok, reading_msg, highlight_files, words, events, errors }.
+-- Returns { reading_ok, reading_msg, highlight_files, extras, events, errors }.
 function Loomera:fullSync(opts)
     opts = opts or {}
     local summary = { reading_ok = false, reading_msg = "", highlight_files = 0,
-                      words = 0, events = 0, errors = 0 }
+                      extras = {}, events = 0, errors = 0 }
     if not self:isConfigured() then
         summary.errors = summary.errors + 1
         return summary
@@ -739,11 +707,15 @@ function Loomera:fullSync(opts)
         end)
     end
 
-    -- 4) Vocabulary.
-    pcall(function()
-        local ok, n = self:_pushVocab(opts.force_all)
-        if ok then summary.words = n else summary.errors = summary.errors + 1 end
-    end)
+    -- 4) Per-install add-on steps (loomera_local.lua); none in a stock plugin.
+    -- Each hook(self, opts) returns ok[, short label for the sync message].
+    for _i, hook in ipairs(Loomera.sync_hooks) do
+        pcall(function()
+            local ok, label = hook(self, opts)
+            if not ok then summary.errors = summary.errors + 1
+            elseif label and label ~= "" then summary.extras[#summary.extras + 1] = label end
+        end)
+    end
 
     local now = os.time()
     -- On overall success, advance the incremental watermark.
@@ -752,7 +724,7 @@ function Loomera:fullSync(opts)
     end
     self.store:saveSetting("last_result", {
         at = now, errors = summary.errors, reading = summary.reading_msg,
-        highlights = summary.highlight_files, words = summary.words, events = summary.events,
+        highlights = summary.highlight_files, extras = summary.extras, events = summary.events,
     })
     pcall(function() self.store:flush() end)
     _last_autosync = now
@@ -778,7 +750,7 @@ function Loomera:manualSync()
         end
         local reading = summary.reading_ok and _("reading ✓") or _("reading ✗")
         local extra = ""
-        if summary.words > 0 then extra = extra .. T(_(", %1 words"), tostring(summary.words)) end
+        for _i, label in ipairs(summary.extras) do extra = extra .. ", " .. label end
         if summary.events > 0 then extra = extra .. T(_(", %1 status updates"), tostring(summary.events)) end
         if summary.errors == 0 then
             self:notify(T(_("Loomera: synced — %1, %2 highlight files%3"),
@@ -1451,7 +1423,9 @@ function Loomera:showStatus()
     if r.at then
         lines[#lines + 1] = T(_("Reading: %1"), r.reading ~= "" and r.reading or "—")
         lines[#lines + 1] = T(_("Highlight files: %1"), r.highlights or 0)
-        lines[#lines + 1] = T(_("Words: %1"), r.words or 0)
+        for _i, label in ipairs(type(r.extras) == "table" and r.extras or {}) do
+            lines[#lines + 1] = label
+        end
         lines[#lines + 1] = T(_("Status updates: %1"), r.events or 0)
     end
     local lf = tonumber(self.store:readSetting("last_full_stats")) or 0
@@ -1527,7 +1501,7 @@ function Loomera:addToMainMenu(menu_items)
                             UIManager:show(InfoMessage:new{
                                 text = table.concat({
                                     _("Loomera syncs your reading, highlights, finished"),
-                                    _("books + ratings and looked-up words to your own server."),
+                                    _("books + ratings to your own server."),
                                     "",
                                     T(_("Version: %1"), self:localVersion()),
                                     T(_("Server: %1"), server),
@@ -1777,6 +1751,18 @@ function Loomera:onPowerOff()
     -- And when the device is turned off.
     self:_autoSync()
 end
+
+-- Per-install add-on (loomera_local.lua): only present when this device's server
+-- ships one. Guarded like display mode — it can never stop the plugin loading.
+pcall(function()
+    local okr, mod = pcall(require, "loomera_local")
+    if okr and type(mod) == "table" and mod.install then
+        mod.install(Loomera, {
+            decode_json = decode_json, read_file_bytes = read_file_bytes,
+            file_mtime = file_mtime, checkpoint = checkpoint, logger = logger,
+        })
+    end
+end)
 
 -- Display mode (loomera_display.lua). Guarded: a missing/broken file must never
 -- stop the plugin loading.
