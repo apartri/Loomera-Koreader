@@ -10,7 +10,9 @@ When it syncs (never forcing Wi-Fi on except when you tap Sync / Check for updat
   * as soon as Wi-Fi connects, on sleep, on power-off and when a book closes;
   * right after you mark a book finished (or rate it) — if the server is reachable.
 New magazine issues your server publishes are downloaded into Periodicals/ when
-Wi-Fi comes up (at most every 3 hours) or via Tools → Loomera → Download periodicals.
+Wi-Fi comes up (at most every 3 hours) or via Tools → Loomera → Download periodicals
+& feeds — and so are articles from your own RSS feeds (Periodicals/Feeds/<Feed>/,
+newest unread few per feed; finished ones are cleared after their highlights sync).
 Before each push it asks KOReader to write the open book's progress + stats to
 disk, and checkpoints the SQLite WAL, so the server never gets a stale copy.
 
@@ -22,6 +24,8 @@ Server contract (all POSTs/GETs except /opds carry  Authorization: Bearer <token
   POST /nightly/koreader_event JSON {events:[...]}  finished / reading / rating
   GET  /nightly/koreader-plugin/manifest|file/<name>   self-update
   GET  /nightly/koreader/periodicals/manifest|file    magazine issues → Periodicals/
+  GET  /nightly/koreader/feeds/manifest|file?id=      your feeds → Periodicals/Feeds/
+  POST /nightly/koreader/feeds/read  JSON {ids:[...]} articles finished/deleted here
   GET  /opds                   OPDS catalog (no auth)
 Older servers without the newer endpoints are detected (404) and the plugin falls
 back to the full upload, so a new plugin is safe against an old server.
@@ -1338,6 +1342,167 @@ function Loomera:syncPeriodicals()
     return res
 end
 
+------------------------------------------------------------------------------
+-- Your own feeds (RSS/Atom you added in Loomera → Periodicals → Your feeds).
+-- One EPUB per article in <home>/Periodicals/Feeds/<Feed>/. Policy:
+--   * each feed keeps its newest N UNREAD articles here (N set per feed on the
+--     server, default 5; 0 = none) — the server's manifest is that list;
+--   * an article you finish (KOReader "complete", or read to >= 98%) or delete
+--     here is removed after its highlights are pushed, and reported read — the
+--     next-newest unread one arrives on the next sync;
+--   * one that drops out of the newest N is removed (highlights pushed first);
+--   * the article you have open is never touched, and only files this plugin
+--     downloaded are ever removed.
+--   GET  /nightly/koreader/feeds/manifest → {feeds:[{dir, articles:[{id,name,size}]}]}
+--   GET  /nightly/koreader/feeds/file?id=<id>
+--   POST /nightly/koreader/feeds/read {ids:[…]}
+------------------------------------------------------------------------------
+
+local FEEDS_DIR = "Feeds"
+
+local function article_finished(path)
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or not DocSettings then return false end
+    local done = false
+    pcall(function()
+        if DocSettings.hasSidecarFile and not DocSettings:hasSidecarFile(path) then return end
+        local ds = DocSettings:open(path)
+        local s = ds:readSetting("summary")
+        local pf = tonumber(ds:readSetting("percent_finished")) or 0
+        done = (type(s) == "table" and s.status == "complete") or pf >= 0.98
+    end)
+    return done
+end
+
+-- Push the article's highlights, then delete it with its sidecar + history entry.
+function Loomera:_removeArticle(path)
+    local lua_path, book_base = self:sidecarForFile(path)
+    if lua_path and not self:_pushOneSidecar(lua_path, book_base) then return false end
+    os.remove(path)
+    pcall(function() require("docsettings"):open(path):purge() end)
+    pcall(function() require("readhistory"):removeItemByPath(path) end)
+    return true
+end
+
+-- Returns { new, finished, removed, errors, feeds, on_device, root } or nil, reason.
+function Loomera:syncFeeds()
+    local lfs = lfs_mod()
+    local root = self:periodicalsRoot()
+    if not lfs or not root then return nil, _("no home folder set") end
+    local idx = self.store:readSetting("feed_files") or {}          -- rel path → article id
+    local pending = self.store:readSetting("feed_read_pending") or {}
+    local open_file = self.ui and self.ui.document and self.ui.document.file
+    local res = { new = 0, finished = 0, removed = 0, errors = 0, feeds = 0, on_device = 0,
+                  root = root .. "/" .. FEEDS_DIR }
+    local function save()
+        self.store:saveSetting("feed_files", idx)
+        self.store:saveSetting("feed_read_pending", pending)
+        pcall(function() self.store:flush() end)
+    end
+
+    -- 1) Finished here, or deleted by you → read.
+    for rel, id in pairs(idx) do
+        local path = root .. "/" .. rel
+        if lfs.attributes(path, "mode") ~= "file" then
+            table.insert(pending, id)
+            idx[rel] = nil
+        elseif path ~= open_file and article_finished(path) then
+            if self:_removeArticle(path) then
+                table.insert(pending, id)
+                idx[rel] = nil
+                res.finished = res.finished + 1
+            end
+        end
+    end
+    -- 2) Tell the server (kept and retried next time if this fails).
+    if #pending > 0 then
+        local ok, code = self.httpPostJson(self:baseUrl() .. "/nightly/koreader/feeds/read",
+            { ids = pending }, self.sync_token, 20)
+        if ok and tonumber(code) == 200 then pending = {} end
+    end
+
+    -- 3) What the server wants here now.
+    local ok, code, body = self.httpGet(self:baseUrl() .. "/nightly/koreader/feeds/manifest",
+        15, self.sync_token)
+    if not ok then save(); return nil, tostring(body or code) end
+    if tonumber(code) == 404 then save(); return nil, "off" end
+    local j = tonumber(code) == 200 and decode_json(body)
+    if type(j) ~= "table" or type(j.feeds) ~= "table" then
+        save(); return nil, T(_("server error (%1)"), tostring(code))
+    end
+
+    local wanted = {}
+    for _i, feed in ipairs(j.feeds) do
+        if safe_rel(feed.dir) and not feed.dir:find("/", 1, true) and type(feed.articles) == "table" then
+            res.feeds = res.feeds + 1
+            local dir = root .. "/" .. FEEDS_DIR .. "/" .. feed.dir
+            if #feed.articles > 0 and not mkdir_p(lfs, dir) then
+                res.errors = res.errors + 1
+                res.why = res.why or T(_("couldn't create folder %1"), dir)
+            else
+                for _k, a in ipairs(feed.articles) do
+                    if safe_rel(a.name) and not a.name:find("/", 1, true) and tonumber(a.id) then
+                        local rel = FEEDS_DIR .. "/" .. feed.dir .. "/" .. a.name
+                        local dest = root .. "/" .. rel
+                        wanted[rel] = true
+                        if lfs.attributes(dest, "size") == tonumber(a.size) then
+                            idx[rel] = tonumber(a.id)
+                        else
+                            local tmp = dest .. ".part"
+                            local good, dl_code = self.httpDownload(self:baseUrl()
+                                .. "/nightly/koreader/feeds/file?id=" .. tostring(a.id), tmp, self.sync_token, 120)
+                            if good and lfs.attributes(tmp, "size") == tonumber(a.size) then
+                                os.rename(tmp, dest)
+                                idx[rel] = tonumber(a.id)
+                                res.new = res.new + 1
+                            else
+                                os.remove(tmp)
+                                res.errors = res.errors + 1
+                                res.why = res.why or T(_("download of %1 failed (%2)"), a.name, tostring(dl_code))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4) Articles that left the newest-N (not read — just superseded or the feed
+    --    was removed): highlights first, never the open one.
+    for rel, _id in pairs(idx) do
+        if not wanted[rel] then
+            local path = root .. "/" .. rel
+            if path ~= open_file and self:_removeArticle(path) then
+                idx[rel] = nil
+                res.removed = res.removed + 1
+            end
+        end
+    end
+    -- 5) Empty feed folders go (rmdir only removes empty ones).
+    local froot = root .. "/" .. FEEDS_DIR
+    if lfs.attributes(froot, "mode") == "directory" then
+        for entry in lfs.dir(froot) do
+            if entry ~= "." and entry ~= ".." then pcall(lfs.rmdir, froot .. "/" .. entry) end
+        end
+        pcall(lfs.rmdir, froot)
+    end
+    for _rel in pairs(idx) do res.on_device = res.on_device + 1 end
+    save()
+
+    if res.new > 0 or res.removed > 0 or res.finished > 0 then
+        pcall(function()
+            local FileManager = require("apps/filemanager/filemanager")
+            if FileManager.instance then FileManager.instance:onRefresh() end
+        end)
+    end
+    return res
+end
+
+local function feeds_message(res)
+    if not res or res.new == 0 then return nil end
+    return T(_("Feeds: %1 new article(s) in Periodicals/Feeds/"), res.new)
+end
+
 local function periodicals_message(res)
     if res.new_issues > 0 then
         return T(_("Periodicals: %1 new issue(s) in Periodicals/ (%2 articles)"), res.new_issues, res.articles)
@@ -1354,13 +1519,15 @@ function Loomera:_maybePeriodicals()
     local last = tonumber(self.store:readSetting("last_periodicals")) or 0
     if now - last < self.PERIODICALS_EVERY then return end
     local res = self:syncPeriodicals()
-    if not res then return end
-    if res.errors == 0 then
+    local fres = self:syncFeeds()
+    if (res and res.errors == 0) or (fres and fres.errors == 0) then
         self.store:saveSetting("last_periodicals", now)
         pcall(function() self.store:flush() end)
     end
-    local msg = periodicals_message(res)
-    if msg then self:notify(msg, 5) end
+    local msgs = {}
+    if res then table.insert(msgs, periodicals_message(res)) end
+    if fres then table.insert(msgs, feeds_message(fres)) end
+    if #msgs > 0 then self:notify(table.concat(msgs, "\n"), 5) end
 end
 
 -- Menu entry: "Download periodicals". OK to bring Wi-Fi up.
@@ -1372,25 +1539,44 @@ function Loomera:manualPeriodicals()
         UIManager:show(busy)
         UIManager:forceRePaint()
         local okc, res, why = pcall(function() return self:syncPeriodicals() end)
+        local okf, fres, fwhy = pcall(function() return self:syncFeeds() end)
         UIManager:close(busy)
+        local lines = {}
         if not okc then
-            return self:notify(T(_("Periodicals failed:\n%1"), tostring(res)), 6)
-        end
-        if not res then
-            if why == "off" then
-                return self:notify(_("Your server doesn't publish any periodicals."), 5)
+            table.insert(lines, T(_("Periodicals failed:\n%1"), tostring(res)))
+        elseif not res then
+            if why ~= "off" then table.insert(lines, T(_("Periodicals failed:\n%1"), tostring(why))) end
+        else
+            table.insert(lines, periodicals_message(res) or _("Periodicals are up to date."))
+            table.insert(lines, T(_("%1 issue(s), %2 articles in:\n%3"), res.issues, res.on_device, res.root))
+            if res.removed > 0 then table.insert(lines, T(_("Removed %1 old issue(s)."), res.removed)) end
+            if res.errors > 0 then
+                table.insert(lines, T(_("%1 problem(s): %2"), res.errors, tostring(res.why or "?")))
             end
-            return self:notify(T(_("Periodicals failed:\n%1"), tostring(why)), 6)
         end
-        self.store:saveSetting("last_periodicals", os.time())
-        pcall(function() self.store:flush() end)
-        local out = periodicals_message(res) or _("Periodicals are up to date.")
-        out = out .. "\n" .. T(_("%1 issue(s), %2 articles in:\n%3"), res.issues, res.on_device, res.root)
-        if res.removed > 0 then out = out .. "\n" .. T(_("Removed %1 old issue(s)."), res.removed) end
-        if res.errors > 0 then
-            out = out .. "\n" .. T(_("%1 problem(s): %2"), res.errors, tostring(res.why or "?"))
+        if not okf then
+            table.insert(lines, T(_("Feeds failed:\n%1"), tostring(fres)))
+        elseif fres then
+            if fres.feeds > 0 or fres.on_device > 0 then
+                table.insert(lines, T(_("Feeds: %1 new, %2 on this device"), fres.new, fres.on_device))
+                if fres.finished > 0 then
+                    table.insert(lines, T(_("Cleared %1 finished article(s)."), fres.finished))
+                end
+                if fres.errors > 0 then
+                    table.insert(lines, T(_("%1 feed problem(s): %2"), fres.errors, tostring(fres.why or "?")))
+                end
+            end
+        elseif fwhy ~= "off" then
+            table.insert(lines, T(_("Feeds failed:\n%1"), tostring(fwhy)))
         end
-        self:notify(out, 5)
+        if (res or fres) then
+            self.store:saveSetting("last_periodicals", os.time())
+            pcall(function() self.store:flush() end)
+        end
+        if #lines == 0 then
+            return self:notify(_("Your server doesn't publish any periodicals or feeds."), 5)
+        end
+        self:notify(table.concat(lines, "\n"), 6)
     end)
 end
 
@@ -1458,7 +1644,7 @@ function Loomera:addToMainMenu(menu_items)
                 callback = function() self:openOPDS() end,
             },
             {
-                text = _("Download periodicals"),
+                text = _("Download periodicals & feeds"),
                 callback = function() self:manualPeriodicals() end,
             },
             {
