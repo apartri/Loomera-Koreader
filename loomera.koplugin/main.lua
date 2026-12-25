@@ -591,8 +591,19 @@ function Loomera:sidecarForFile(file)
         return nil
     end
 
-    -- 1) Preferred: ask DocSettings for the sidecar directory.
     local ok, DocSettings = pcall(require, "docsettings")
+    -- 0) Where KOReader actually keeps it: the book folder, the central
+    --    docsettings folder or the hash folder (findSidecarFile checks all,
+    --    so a book whose metadata isn't beside the file is still found).
+    if ok and DocSettings and DocSettings.findSidecarFile then
+        local okf, found = pcall(function() return DocSettings:findSidecarFile(file) end)
+        if okf and type(found) == "string" and found ~= "" then
+            local f = io.open(found, "rb")
+            if f then f:close(); return found, book_base end
+        end
+    end
+
+    -- 1) Ask DocSettings for the sidecar directory.
     if ok and DocSettings and DocSettings.getSidecarDir then
         local okd, dir = pcall(function() return DocSettings:getSidecarDir(file) end)
         if okd and dir then
@@ -662,7 +673,7 @@ end
 --   3) Highlight sidecars from ReadHistory: only those modified since the last
 --      successful sync, or every one when force_all.
 --   4) Any per-install add-on steps (Loomera.sync_hooks; empty in a stock plugin).
---   On overall success stores last_sync = os.time(). Always records the result
+--   On overall success stores last_sync = the time this sync started. Always records the result
 --   for the menu's status line.
 --
 -- Returns { reading_ok, reading_msg, highlight_files, extras, events, errors }.
@@ -676,6 +687,9 @@ function Loomera:fullSync(opts)
     end
 
     local last_sync = tonumber(self.store:readSetting("last_sync")) or 0
+    -- Watermark = when this sync STARTED (minus a second), so a sidecar saved
+    -- while it runs is still newer than the watermark and goes next time.
+    local started = os.time() - 1
 
     -- 1) Finish / rating events first (they're what you just did).
     pcall(function()
@@ -724,7 +738,7 @@ function Loomera:fullSync(opts)
     local now = os.time()
     -- On overall success, advance the incremental watermark.
     if summary.errors == 0 then
-        self.store:saveSetting("last_sync", now)
+        self.store:saveSetting("last_sync", started)
     end
     self.store:saveSetting("last_result", {
         at = now, errors = summary.errors, reading = summary.reading_msg,
